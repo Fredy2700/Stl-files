@@ -1,8 +1,8 @@
 import numpy as np, trimesh
 from PIL import Image, ImageDraw
 from scipy import ndimage as ndi
-B='/root/.claude/uploads/c117cf30-dd26-53c5-92f5-7e3a05ff5346/3689c407-makerlab_261129200559_ERJP.stl'
-S='/root/.claude/uploads/c117cf30-dd26-53c5-92f5-7e3a05ff5346/54983dcc-image.png'
+import sys
+B, S = sys.argv[1], sys.argv[2]   # bust STL, photo PNG
 m=trimesh.load(B)
 im=Image.open(S).convert('RGBA'); a=np.array(im)[...,3]>128
 ys,xs=np.where(a); photo=a[ys.min():ys.max()+1, xs.min():xs.max()+1]
@@ -13,7 +13,6 @@ Wb=int(np.ceil(m.extents[0]*R))+2; Hb=int(np.ceil(m.extents[2]*R))+2
 sil=Image.new('L',(Wb,Hb),0); dr=ImageDraw.Draw(sil)
 P=np.c_[(m.vertices[:,0]-b[0,0])*R+1, (b[1,2]-m.vertices[:,2])*R+1]
 for f in m.faces: dr.polygon([tuple(P[i]) for i in f],fill=255)
-sil.save('bustsil.png')
 sil=np.array(sil)>0
 print('bust sil',sil.shape)
 best=(0,)
@@ -45,4 +44,4 @@ for sg in np.linspace(sig-0.1,sig+0.1,11):
       s=score(sg,uu,vv,mir)
       if s>best[0]: best=(s,sg,uu,vv,mir)
 print('best',best)
-np.save('fit.npy',np.array(best[1:]))
+np.save(sys.argv[3] if len(sys.argv) > 3 else 'bust_fit.npy',np.array(best[1:]))
