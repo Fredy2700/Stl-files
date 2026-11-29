@@ -1,88 +1,98 @@
-import numpy as np, trimesh
+"""Maid statue v2: photo cutout -> rounded 3D figurine on a base (Bambu A1)."""
+import sys, numpy as np, trimesh
 from PIL import Image
 from scipy import ndimage as ndi
-
-SRC='/root/.claude/uploads/c117cf30-dd26-53c5-92f5-7e3a05ff5346/54983dcc-image.png'
-TOTAL_H=150.0; BASE_H=8.0; FIG_H=TOTAL_H-BASE_H+1.0
-im=Image.open(SRC).convert('RGBA')
-# crop to alpha bbox
-a=np.array(im)[...,3]>128
-ys,xs=np.where(a); im=im.crop((xs.min(),ys.min(),xs.max()+1,ys.max()+1))
-W0,H0=im.size
-RES=0.5  # mm per cell
-H=int(round(FIG_H/RES)); W=int(round(H*W0/H0)); mm_px=FIG_H/H
-im=im.resize((W,H),Image.LANCZOS)
-arr=np.array(im).astype(float)
-mask=arr[...,3]>128
-mask=ndi.binary_opening(mask,iterations=1)
-lab,n=ndi.label(mask); 
-if n>1:
-    sizes=ndi.sum(mask,lab,range(1,n+1)); keep=[i+1 for i,s in enumerate(sizes) if s>150]
-    mask=np.isin(lab,keep)
-mask=ndi.binary_fill_holes(mask)
-lum=(arr[...,:3]@[0.299,0.587,0.114])/255
-lum=ndi.gaussian_filter(lum,1.0)
-dist=ndi.distance_transform_edt(mask)*mm_px
-R=9.0            # mm : radius where profile reaches full thickness
-TMAX=26.0; TMIN=3.0
-d=np.clip(dist/R,0,1)
-prof=np.sqrt(1-(1-d)**2)
-t=TMIN+(TMAX-TMIN)*prof + 1.2*(lum-0.5)*prof
-t=np.maximum(t,TMIN)
-t=ndi.gaussian_filter(t,0.8)*mask+0  # smooth
-t=np.where(mask,np.maximum(t,TMIN),0)
-
-# vertex grid (H+1, W+1); vertex thickness = mean of adjacent inside cells
-pad=np.pad(t,1); pm=np.pad(mask,1).astype(float)
-vt=np.zeros((H+1,W+1)); vc=np.zeros((H+1,W+1))
-for dy in (0,1):
-    for dx in (0,1):
-        vt+=pad[dy:dy+H+1,dx:dx+W+1]; vc+=pm[dy:dy+H+1,dx:dx+W+1]
-vt=np.where(vc>0,vt/np.maximum(vc,1),0)
-X=(np.arange(W+1)-W/2)*mm_px
-Z=(H-np.arange(H+1))*mm_px+BASE_H-1.0   # embed 1mm into base
-idx=lambda r,c:r*(W+1)+c
-N=(H+1)*(W+1)
-gx,gz=np.meshgrid(X,Z)
-vert=np.zeros((2*N,3))
-vert[:N,0]=gx.ravel(); vert[:N,2]=gz.ravel(); vert[:N,1]=(vt/2).ravel()      # front
-vert[N:,0]=gx.ravel(); vert[N:,2]=gz.ravel(); vert[N:,1]=-(vt/2).ravel()     # back
-F=[]
-rs,cs=np.where(mask)
-mp=np.pad(mask,1)
-for r,c in zip(rs,cs):
-    a,b,cc,dd=idx(r,c),idx(r,c+1),idx(r+1,c+1),idx(r+1,c)   # a TL,b TR,cc BR,dd BL
-    # front (+y normal): view from +y, x right, z up -> TL,BL,BR / TL,BR,TR
-    F+= [[a,dd,cc],[a,cc,b]]
-    F+= [[a+N,cc+N,dd+N],[a+N,b+N,cc+N]]
-    # walls
-    if not mp[r+1-1,c+1]:   # up neighbour (top edge a-b)
-        F+=[[a,b,b+N],[a,b+N,a+N]]
-    if not mp[r+1+1,c+1]:   # bottom edge dd-cc
-        F+=[[dd,dd+N,cc+N],[dd,cc+N,cc]]
-    if not mp[r+1,c+1-1]:   # left edge a-dd
-        F+=[[a,a+N,dd+N],[a,dd+N,dd]]
-    if not mp[r+1,c+1+1]:   # right edge b-cc
-        F+=[[b,cc+N,b+N],[b,cc,cc+N]]
-fig=trimesh.Trimesh(vert,np.array(F),process=True)
-fig.remove_unreferenced_vertices()
-trimesh.repair.fix_normals(fig)
-print('figure watertight',fig.is_watertight,'bounds',fig.bounds.round(1).tolist())
-
-# base: rounded rectangle slab with slight bevel
-fw=fig.bounds[1][0]-fig.bounds[0][0]
-BW=fw+14; BD=52.0
 from shapely.geometry import box
-poly=box(-BW/2+6,-BD/2+6,BW/2-6,BD/2-6).buffer(6,resolution=24)
-base=trimesh.creation.extrude_polygon(poly,BASE_H)
-# 45mm... center in x at figure center
-cx=(fig.bounds[0][0]+fig.bounds[1][0])/2
-base.apply_translation([cx,0,0])
-# polygon is in XY, extrude along Z -> good (Z up)
-import manifold3d
-u=trimesh.boolean.union([fig,base],engine='manifold')
-# center x, put on bed
-u.apply_translation([-u.bounds[:,0].mean(),-u.bounds[:,1].mean(),-u.bounds[0][2]])
-print('final watertight',u.is_watertight,'volume cm3',round(u.volume/1000,1),'size mm',u.extents.round(1).tolist())
-out='/home/user/Stl-files/maid_statue.stl'
-u.export(out)
+
+SRC = sys.argv[1] if len(sys.argv) > 1 else 'source.png'
+OUT = sys.argv[2] if len(sys.argv) > 2 else 'maid_statue.stl'
+TOTAL_H, BASE_H, EMBED = 150.0, 8.0, 1.0
+FIG_H = TOTAL_H - BASE_H + EMBED
+RES = 0.3                     # mm per grid cell
+TMAX, TMIN = 30.0, 3.2        # max body depth / min wall (pole, ties)
+
+im = Image.open(SRC).convert('RGBA')
+a = np.array(im)[..., 3] > 128
+ys, xs = np.where(a)
+im = im.crop((xs.min(), ys.min(), xs.max() + 1, ys.max() + 1))
+H = int(round(FIG_H / RES)); W = int(round(H * im.size[0] / im.size[1])); px = FIG_H / H
+arr = np.array(im.resize((W, H), Image.LANCZOS)).astype(float)
+
+# --- silhouette: keep real gaps (arm/torso), fill only pin-holes
+mask = arr[..., 3] > 128
+mask = ndi.binary_opening(mask, iterations=1)
+holes = ndi.binary_fill_holes(mask) & ~mask
+hl, hn = ndi.label(holes)
+if hn:
+    hs = ndi.sum(holes, hl, range(1, hn + 1))
+    mask |= np.isin(hl, [i + 1 for i, s in enumerate(hs) if s * px * px < 4.0])
+lab, n = ndi.label(mask)
+if n > 1:
+    sz = ndi.sum(mask, lab, range(1, n + 1)); mask = lab == (np.argmax(sz) + 1)
+
+# --- depth: treat every part as a round cross-section of its local radius
+d = ndi.distance_transform_edt(mask) * px
+rloc = ndi.maximum_filter(d, size=int(14 / px))          # local half-width
+rloc = ndi.gaussian_filter(rloc, 4) ; rloc = np.maximum(rloc, d)
+t = 2 * np.sqrt(np.clip(d * (2 * rloc - d), 0, None))
+t = TMAX * np.tanh(t / TMAX)                              # soft cap for torso
+t = np.maximum(t, TMIN)
+# anatomy corrections: head deeper than wide, shoes extend forward
+rows = (np.arange(H) / H)[:, None]                       # 0 = top, 1 = feet
+head = np.clip((0.15 - rows) / 0.03, 0, 1)
+t = t * (1 + 0.35 * head)
+shoe = np.clip((rows - 0.925) / 0.02, 0, 1) * (d > 0)
+
+# --- surface detail from photo (front only): high-pass luminance
+rgb = arr[..., :3] / 255
+lum = rgb @ [0.299, 0.587, 0.114]
+lum = np.where(mask, lum, ndi.gaussian_filter(lum, 2))
+hp = lum - ndi.gaussian_filter(lum, 3.0 / px)
+hp = ndi.gaussian_filter(hp, 0.6)
+mx, mn = rgb.max(-1), rgb.min(-1)
+blue = (rgb[..., 2] - rgb[..., 0] > 0.25) & (mx - mn > 0.25)   # pole + purple end
+inner = np.clip(d / 1.5, 0, 1)                                 # keep edges clean
+front = t / 2 + 6.0 * shoe * np.clip(d / 2.5, 0, 1) + inner * (1.6 * hp + 0.8 * (lum - 0.5)) + 1.0 * blue * inner
+back = -t / 2 + 1.5 * shoe * np.clip(d / 2.5, 0, 1)
+front = np.where(mask, front, 0); back = np.where(mask, back, 0)
+front = np.maximum(front, back + TMIN)
+
+# --- vertex fields = mean of adjacent inside cells
+def tovert(f):
+    p = np.pad(f, 1); m = np.pad(mask, 1).astype(float); s = np.zeros((H + 1, W + 1)); c = s.copy()
+    for dy in (0, 1):
+        for dx in (0, 1):
+            s += (p * m)[dy:dy + H + 1, dx:dx + W + 1]; c += m[dy:dy + H + 1, dx:dx + W + 1]
+    return s / np.maximum(c, 1)
+vf, vb = tovert(front), tovert(back)
+X = (np.arange(W + 1) - W / 2) * px
+Z = (H - np.arange(H + 1)) * px + BASE_H - EMBED
+gx, gz = np.meshgrid(X, Z); N = (H + 1) * (W + 1)
+V = np.vstack([np.c_[gx.ravel(), vf.ravel(), gz.ravel()], np.c_[gx.ravel(), vb.ravel(), gz.ravel()]])
+
+r, c = np.where(mask)
+A, B, C, D = r * (W + 1) + c, r * (W + 1) + c + 1, (r + 1) * (W + 1) + c + 1, (r + 1) * (W + 1) + c
+F = [np.c_[A, D, C], np.c_[A, C, B], np.c_[A + N, C + N, D + N], np.c_[A + N, B + N, C + N]]
+mp = np.pad(mask, 1)
+for nb, (p, q) in [((-1, 0), (A, B)), ((1, 0), (C, D)), ((0, -1), (D, A)), ((0, 1), (B, C))]:
+    s = ~mp[r + 1 + nb[0], c + 1 + nb[1]]; p, q = p[s], q[s]
+    F += [np.c_[p, q + N, q], np.c_[p, p + N, q + N]]
+fig = trimesh.Trimesh(V, np.vstack(F), process=True)
+trimesh.repair.fix_normals(fig)
+
+# --- base
+cx = fig.bounds[:, 0].mean(); BW = fig.extents[0] + 14; BD = 56.0; rr = 8
+base = trimesh.creation.extrude_polygon(box(-BW/2+rr, -BD/2+rr, BW/2-rr, BD/2-rr).buffer(rr, resolution=32), BASE_H)
+base.apply_translation([cx, 0, 0])
+u = trimesh.boolean.union([fig, base], engine='manifold')
+try:
+    import fast_simplification
+    v2, f2 = fast_simplification.simplify(u.vertices, u.faces, target_reduction=0.55)
+    u2 = trimesh.Trimesh(v2, f2, process=True)
+    if u2.is_watertight: u = u2
+except ImportError:
+    pass
+u.apply_translation([-u.bounds[:, 0].mean(), -u.bounds[:, 1].mean(), -u.bounds[0, 2]])
+print('watertight', u.is_watertight, '| faces', len(u.faces), '| size mm', u.extents.round(1).tolist(),
+      '| volume cm3', round(u.volume / 1000, 1))
+u.export(OUT)
